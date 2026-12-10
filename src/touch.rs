@@ -309,7 +309,7 @@ impl TouchClassifier {
                 start_y,
                 down_at,
                 armed: true,
-            } if false && now >= down_at + LONG_PRESS => {
+            } if now >= down_at + LONG_PRESS => {
                 self.state = State::LongPressed { pointer };
                 Some(Gesture::LongPress {
                     x: start_x,
