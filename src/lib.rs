@@ -76,6 +76,7 @@ pub mod momentum;
 pub mod packages;
 pub mod platform_view;
 pub mod target_platform;
+pub mod touch;
 
 // ── System chrome (status bar / navigation bar) styling ──────────────────────
 

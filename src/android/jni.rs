@@ -396,13 +396,6 @@ pub fn shared_platform() -> Option<SharedPlatform> {
         .map(|arc| SharedPlatform::new(Arc::clone(arc)))
 }
 
-// ── input event types ─────────────────────────────────────────────────────────
-
-/// Motion event action constants from the NDK.
-const AMOTION_EVENT_ACTION_DOWN: u32 = 0;
-const AMOTION_EVENT_ACTION_UP: u32 = 1;
-const AMOTION_EVENT_ACTION_MOVE: u32 = 2;
-
 // ── night mode query via NDK Configuration ───────────────────────────────────
 
 /// Query the current night mode using the NDK Configuration API.
@@ -503,26 +496,12 @@ fn process_input_events(app: &AndroidApp) {
                             for i in 0..pointer_count {
                                 let pointer = motion_event.pointer_at_index(i);
 
-                                let touch_action = match action {
-                                    MotionAction::Down => AMOTION_EVENT_ACTION_DOWN,
-                                    MotionAction::PointerDown => {
-                                        // For pointer down, only dispatch the specific pointer
-                                        if i != motion_event.pointer_index() {
-                                            continue;
-                                        }
-                                        AMOTION_EVENT_ACTION_DOWN
-                                    }
-                                    MotionAction::Up => AMOTION_EVENT_ACTION_UP,
-                                    MotionAction::PointerUp => {
-                                        // For pointer up, only dispatch the specific pointer
-                                        if i != motion_event.pointer_index() {
-                                            continue;
-                                        }
-                                        AMOTION_EVENT_ACTION_UP
-                                    }
-                                    MotionAction::Move => AMOTION_EVENT_ACTION_MOVE,
-                                    MotionAction::Cancel => AMOTION_EVENT_ACTION_UP,
-                                    _ => continue,
+                                let Some(touch_action) = crate::touch::android_touch_action(
+                                    u32::from(action),
+                                    motion_event.pointer_index(),
+                                    i,
+                                ) else {
+                                    continue;
                                 };
 
                                 let touch = crate::android::TouchPoint {
@@ -533,7 +512,7 @@ fn process_input_events(app: &AndroidApp) {
                                 };
 
                                 log::debug!(
-                                    "process_input_events: dispatching touch id={} x={:.0} y={:.0} action={}",
+                                    "process_input_events: dispatching touch id={} x={:.0} y={:.0} action={:?}",
                                     touch.id, touch.x, touch.y, touch.action,
                                 );
 

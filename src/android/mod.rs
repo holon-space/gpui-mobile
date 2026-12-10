@@ -229,8 +229,7 @@ pub struct TouchPoint {
     pub id: i32,
     pub x: f32,
     pub y: f32,
-    /// `AMOTION_EVENT_ACTION_*` action masked to a single pointer.
-    pub action: u32,
+    pub action: crate::touch::TouchAction,
 }
 
 // ── shared logging helper ─────────────────────────────────────────────────────

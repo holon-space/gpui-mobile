@@ -758,7 +758,7 @@ impl AndroidWindow {
         if let Some(mut cb) = cb {
             let scale = self.scale_factor();
             log::debug!(
-                "handle_touch: id={} action={} phys=({:.0},{:.0}) logical=({:.0},{:.0}) scale={:.1}",
+                "handle_touch: id={} action={:?} phys=({:.0},{:.0}) logical=({:.0},{:.0}) scale={:.1}",
                 point.id, point.action, point.x, point.y,
                 point.x / scale, point.y / scale, scale,
             );
@@ -769,7 +769,7 @@ impl AndroidWindow {
             }
         } else {
             log::warn!(
-                "handle_touch: NO touch_callback registered — touch dropped (id={} action={})",
+                "handle_touch: NO touch_callback registered — touch dropped (id={} action={:?})",
                 point.id,
                 point.action,
             );
@@ -1164,6 +1164,10 @@ pub struct AndroidPlatformWindow {
     /// replaced when `on_input` is called.
     momentum_input_cb:
         Arc<Mutex<Box<dyn FnMut(gpui::PlatformInput) -> DispatchEventResult + Send>>>,
+    /// Shared by the touch callback and the frame callback, which fires a
+    /// long press while the finger rests still.
+    touch: Arc<Mutex<crate::touch::TouchClassifier>>,
+    touch_epoch: std::time::Instant,
 }
 
 impl AndroidPlatformWindow {
@@ -1188,6 +1192,8 @@ impl AndroidPlatformWindow {
                 pending_scroll_phase: gpui::TouchPhase::Moved,
             })),
             momentum_input_cb: Arc::new(Mutex::new(noop_input_cb)),
+            touch: Arc::default(),
+            touch_epoch: std::time::Instant::now(),
         }
     }
 
@@ -1384,8 +1390,18 @@ impl PlatformWindow for AndroidPlatformWindow {
         // Shared input handler so the frame callback can drain queued IME edit
         // commands into GPUI on the main thread.
         let input_handler = Arc::clone(&self.input_handler);
+        let touch = Arc::clone(&self.touch);
+        let touch_epoch = self.touch_epoch;
 
         self.window.on_request_frame(move || {
+            let long_press = touch.lock().frame(touch_epoch.elapsed());
+            if let Some(long_press) = long_press {
+                let mut cb = input_cb.lock();
+                for input in long_press.platform_inputs(gpui::Modifiers::default(), 1) {
+                    let _ = cb(input);
+                }
+            }
+
             // ── Drain coalesced touch-scroll deltas ──────────────────
             // The touch callback accumulates scroll deltas into
             // MomentumState rather than emitting ScrollWheel events
@@ -1578,244 +1594,84 @@ impl PlatformWindow for AndroidPlatformWindow {
         };
 
         // ── Touch events → PlatformInput ─────────────────────────────────
-        //
-        // Android touch events must be translated into both mouse events
-        // (for taps / clicks) and scroll-wheel events (for drag-to-scroll).
-        //
-        // A small state machine distinguishes the two gestures:
-        //
-        //   DOWN  → record start position, enter "pending" state
-        //   MOVE  → if finger moved > threshold → switch to "scrolling",
-        //           cancel the mouse-down, emit ScrollWheel deltas
-        //   UP    → if still "pending" → emit MouseDown + MouseUp (tap)
-        //           if "scrolling"   → emit final ScrollWheel (Ended) +
-        //           start momentum fling
-        //
-        // The threshold is in logical pixels (~8 px ≈ ~3 mm at 160 dpi).
+        // `crate::touch` classifies; this closure adds the Android parts:
+        // scroll deltas collect in `MomentumState` and go out once per frame,
+        // and a lift that ends a scroll starts the fling.
         {
             let cb = Arc::clone(&input_cb);
             let scale_factor = self.window.scale_factor();
             let momentum = Arc::clone(&self.momentum);
-
-            /// Distance (logical px) the finger must travel before a touch
-            /// is promoted from a potential tap to a scroll gesture.
-            const SCROLL_SLOP: f32 = 8.0;
-
-            /// Tracks the current touch gesture.
-            #[derive(Clone, Copy, Debug)]
-            enum TouchState {
-                /// No active touch.
-                Idle,
-                /// Finger is down but hasn't moved beyond the slop threshold.
-                Pending { start_x: f32, start_y: f32 },
-                /// Finger has moved beyond the threshold — we are scrolling.
-                Scrolling { prev_x: f32, prev_y: f32 },
-            }
-
-            let state = Mutex::new(TouchState::Idle);
+            let classifier = Arc::clone(&self.touch);
+            let epoch = self.touch_epoch;
 
             self.window.on_touch(move |touch| {
-                // Android delivers touch coordinates in physical (device)
-                // pixels, but GPUI performs layout and hit-testing in logical
-                // pixels.  Divide by scale factor.
-                let logical_x = touch.x / scale_factor;
-                let logical_y = touch.y / scale_factor;
-                let modifiers = gpui::Modifiers::default();
+                use crate::touch::{Gesture, Touch, TouchAction};
 
-                let mut ts = state.lock();
+                let action = touch.action;
+                // Android delivers physical pixels; gpui lays out in logical ones.
+                let (x, y) = (touch.x / scale_factor, touch.y / scale_factor);
 
-                match touch.action {
-                    // ── ACTION_DOWN ──────────────────────────────────────
-                    0 => {
-                        // Cancel any active momentum fling — the user
-                        // touched the screen, so inertia must stop.
-                        // Also flush any pending coalesced scroll.
-                        {
+                if action == TouchAction::Down {
+                    let mut ms = momentum.lock();
+                    ms.scroller.cancel();
+                    ms.velocity_tracker.reset();
+                    ms.pending_scroll_dx = 0.0;
+                    ms.pending_scroll_dy = 0.0;
+                    ms.has_pending_scroll = false;
+                }
+
+                let gestures = classifier.lock().touch(Touch {
+                    pointer: touch.id as u64,
+                    action,
+                    x,
+                    y,
+                    at: epoch.elapsed(),
+                });
+                for gesture in gestures {
+                    let gesture = match gesture {
+                        Gesture::Drag { x, y } => {
+                            momentum.lock().velocity_tracker.record(x, y);
+                            gesture
+                        }
+                        Gesture::ScrollStarted { x, y, dx, dy }
+                        | Gesture::ScrollMoved { x, y, dx, dy } => {
                             let mut ms = momentum.lock();
-                            ms.scroller.cancel();
-                            ms.velocity_tracker.reset();
+                            ms.pending_scroll_dx += dx;
+                            ms.pending_scroll_dy += dy;
+                            ms.pending_scroll_pos_x = x;
+                            ms.pending_scroll_pos_y = y;
+                            if !ms.has_pending_scroll {
+                                ms.pending_scroll_phase = match gesture {
+                                    Gesture::ScrollStarted { .. } => gpui::TouchPhase::Started,
+                                    _ => gpui::TouchPhase::Moved,
+                                };
+                            }
+                            ms.has_pending_scroll = true;
+                            continue;
+                        }
+                        Gesture::ScrollEnded { x, y, dx, dy } => {
+                            let mut ms = momentum.lock();
+                            let (dx, dy) = (ms.pending_scroll_dx + dx, ms.pending_scroll_dy + dy);
                             ms.pending_scroll_dx = 0.0;
                             ms.pending_scroll_dy = 0.0;
                             ms.has_pending_scroll = false;
+                            let (vx, vy) = ms.velocity_tracker.velocity();
+                            ms.velocity_tracker.reset();
+                            ms.scroller.fling(vx, vy, x, y);
+                            Gesture::ScrollEnded { x, y, dx, dy }
                         }
-                        *ts = TouchState::Pending {
-                            start_x: logical_x,
-                            start_y: logical_y,
-                        };
-                        // Do NOT emit MouseDown here — wait until we know
-                        // whether this is a tap or a scroll.  Emitting
-                        // MouseDown immediately causes accidental navigation
-                        // when the user starts scrolling near a button/tab.
-                        //
-                        // - Tap (finger lifts within slop) → emit MouseDown +
-                        //   MouseUp together in ACTION_UP.
-                        // - Scroll (finger exceeds slop) → emit only
-                        //   MouseMove + ScrollWheel, no MouseDown.
-                    }
-
-                    // ── ACTION_MOVE ──────────────────────────────────────
-                    2 => {
-                        // Instead of emitting a ScrollWheel event for every
-                        // single MOVE, accumulate the delta in MomentumState.
-                        // The frame callback will drain and emit one coalesced
-                        // ScrollWheel per frame.  This is the key optimisation
-                        // that prevents N layout passes per frame during a drag.
-                        //
-                        // We DO emit MouseMove immediately for every MOVE so
-                        // that interactive screens (Animations drag line,
-                        // Shaders touch position) update in real time.
-                        let mut ms = momentum.lock();
-
-                        // Record every move for velocity estimation.
-                        ms.velocity_tracker.record(logical_x, logical_y);
-
-                        match *ts {
-                            TouchState::Pending { start_x, start_y } => {
-                                let dx = logical_x - start_x;
-                                let dy = logical_y - start_y;
-                                let distance = (dx * dx + dy * dy).sqrt();
-
-                                if distance > SCROLL_SLOP {
-                                    // Promote to scrolling — accumulate the
-                                    // first scroll delta from the start pos.
-                                    *ts = TouchState::Scrolling {
-                                        prev_x: logical_x,
-                                        prev_y: logical_y,
-                                    };
-                                    ms.pending_scroll_dx += dx;
-                                    ms.pending_scroll_dy += dy;
-                                    ms.pending_scroll_pos_x = logical_x;
-                                    ms.pending_scroll_pos_y = logical_y;
-                                    // Use Started phase for the first batch.
-                                    if !ms.has_pending_scroll {
-                                        ms.pending_scroll_phase = gpui::TouchPhase::Started;
-                                    }
-                                    ms.has_pending_scroll = true;
-                                }
-                                // else: still within slop, stay Pending
-                            }
-                            TouchState::Scrolling { prev_x, prev_y } => {
-                                let dx = logical_x - prev_x;
-                                let dy = logical_y - prev_y;
-                                *ts = TouchState::Scrolling {
-                                    prev_x: logical_x,
-                                    prev_y: logical_y,
-                                };
-                                ms.pending_scroll_dx += dx;
-                                ms.pending_scroll_dy += dy;
-                                ms.pending_scroll_pos_x = logical_x;
-                                ms.pending_scroll_pos_y = logical_y;
-                                if !ms.has_pending_scroll {
-                                    ms.pending_scroll_phase = gpui::TouchPhase::Moved;
-                                }
-                                ms.has_pending_scroll = true;
-                            }
-                            TouchState::Idle => {
-                                // Spurious move without a preceding down — ignore.
-                            }
+                        Gesture::Tap { .. } => {
+                            let mut ms = momentum.lock();
+                            ms.velocity_tracker.reset();
+                            ms.has_pending_scroll = false;
+                            gesture
                         }
-
-                        // Drop momentum lock before dispatching MouseMove.
-                        drop(ms);
-
-                        // Always emit MouseMove so interactive screens can
-                        // track finger position (drag line in Animations,
-                        // gradient control in Shaders).
-                        let position = gpui::point(gpui::px(logical_x), gpui::px(logical_y));
-                        let mut guard = cb.lock();
-                        let _ = guard(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                            position,
-                            modifiers,
-                            pressed_button: Some(gpui::MouseButton::Left),
-                        }));
+                        Gesture::LongPress { .. } => gesture,
+                    };
+                    let mut guard = cb.lock();
+                    for input in gesture.platform_inputs(gpui::Modifiers::default(), 1) {
+                        let _ = guard(input);
                     }
-
-                    // ── ACTION_UP / ACTION_CANCEL ────────────────────────
-                    1 | 3 => {
-                        let position = gpui::point(gpui::px(logical_x), gpui::px(logical_y));
-
-                        match *ts {
-                            TouchState::Pending { start_x, start_y } => {
-                                // Finger lifted without exceeding slop →
-                                // this is a tap.  Emit MouseDown + MouseUp
-                                // together at the original down position so
-                                // hit-testing matches the initial touch point.
-                                {
-                                    let mut ms = momentum.lock();
-                                    ms.velocity_tracker.reset();
-                                    ms.has_pending_scroll = false;
-                                }
-                                let tap_pos = gpui::point(gpui::px(start_x), gpui::px(start_y));
-                                let mut guard = cb.lock();
-                                let _ =
-                                    guard(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                                        button: gpui::MouseButton::Left,
-                                        position: tap_pos,
-                                        modifiers,
-                                        click_count: 1,
-                                        first_mouse: false,
-                                    }));
-                                let _ = guard(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                                    button: gpui::MouseButton::Left,
-                                    position: tap_pos,
-                                    modifiers,
-                                    click_count: 1,
-                                }));
-                            }
-                            TouchState::Scrolling { prev_x, prev_y } => {
-                                // End the active touch-scroll gesture.
-                                // Include the final delta in the coalesced
-                                // accumulator, then flush it immediately
-                                // as an Ended event so the momentum fling
-                                // starts cleanly.
-                                let dx = logical_x - prev_x;
-                                let dy = logical_y - prev_y;
-                                let mut ms = momentum.lock();
-
-                                // Flush any accumulated delta + this final
-                                // move as a single Ended scroll event.
-                                let total_dx = ms.pending_scroll_dx + dx;
-                                let total_dy = ms.pending_scroll_dy + dy;
-                                ms.pending_scroll_dx = 0.0;
-                                ms.pending_scroll_dy = 0.0;
-                                ms.has_pending_scroll = false;
-
-                                // Compute release velocity and start fling.
-                                let (vx, vy) = ms.velocity_tracker.velocity();
-                                ms.velocity_tracker.reset();
-                                ms.scroller.fling(vx, vy, logical_x, logical_y);
-
-                                // Drop momentum lock before dispatching.
-                                drop(ms);
-
-                                let mut guard = cb.lock();
-                                // ScrollWheel Ended for scroll containers.
-                                let _ = guard(gpui::PlatformInput::ScrollWheel(
-                                    gpui::ScrollWheelEvent {
-                                        position,
-                                        delta: gpui::ScrollDelta::Pixels(gpui::point(
-                                            gpui::px(total_dx),
-                                            gpui::px(total_dy),
-                                        )),
-                                        modifiers,
-                                        touch_phase: gpui::TouchPhase::Ended,
-                                    },
-                                ));
-                                // MouseUp for interactive screens (Animations
-                                // drag-to-throw, Shaders touch release).
-                                let _ = guard(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                                    button: gpui::MouseButton::Left,
-                                    position,
-                                    modifiers,
-                                    click_count: 1,
-                                }));
-                            }
-                            TouchState::Idle => {}
-                        }
-                        *ts = TouchState::Idle;
-                    }
-
-                    _ => {} // Unknown action, ignore
                 }
             });
         }
@@ -2328,7 +2184,7 @@ mod tests {
             id: 1,
             x: 100.0,
             y: 200.0,
-            action: 0,
+            action: crate::touch::TouchAction::Down,
         });
 
         let pts = received.lock();

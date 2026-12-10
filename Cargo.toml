@@ -119,6 +119,7 @@ uuid       = { version = "1", features = ["v5"] }
 # ── dev ──────────────────────────────────────────────────────────────────────
 
 [dev-dependencies]
+proptest = "1"
 
 # ── patch: match Zed's pinned forks ──────────────────────────────────────────
 # These patches ensure that transitive deps from gpui/gpui_wgpu resolve
